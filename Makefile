@@ -1,6 +1,6 @@
 CC       ?= cc
-CFLAGS   ?= -Wall -Wextra -O2
-DBGFLAGS ?= -g3 -Wall -Wextra -Wshadow -Wconversion -Wpedantic -O0 -DDEBUG -fsanitize=address,leak,undefined
+CFLAGS   ?= -Wall -Wextra -O2 -D_GNU_SOURCE -std=c11
+DBGFLAGS ?= -g3 -Wall -Wextra -Wshadow -Wconversion -Wpedantic -O0 -DDEBUG -fsanitize=address,leak,undefined -D_GNU_SOURCE -std=c11
 TARGET    = ct
 DBG       = $(TARGET)-debug
 SRCS     := $(wildcard src/*.c)
