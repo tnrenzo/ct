@@ -1,3 +1,5 @@
 *.o
 ct
 ct-debug
+
+*.tar*
