@@ -1,3 +1,6 @@
 *.o
+*.out
 ct
 ct-debug
+
+*.tar*

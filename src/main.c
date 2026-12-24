@@ -1,13 +1,34 @@
+#include <stddef.h>
 #define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <sched.h>
+#include <stdint.h>
+#include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/vfs.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#include <linux/magic.h>
+#include <linux/limits.h>
 
-int rootful(void);
-int container_init(void *arg);
+int rootful(int argc, char **argv);
+int container(void *arg);
 
 static const size_t STACK_SIZE = 1024 * 1024;
+
+typedef struct {
+    uint64_t memory_max;
+    uint64_t memory_swap_max;
+    uint64_t cpu_max;
+    uint64_t pids_max;
+    uint64_t io_max;
+} cgroup_limits;
 
 typedef struct {
     int   uid;
@@ -17,37 +38,111 @@ typedef struct {
     char *hostname;
     char *rootfs_path;
     char *cgroup_path;
+    cgroup_limits limits;
 } ctconfig;
 
-int container_init(void *arg) {
+int container(void *arg) {
     ctconfig *st_arg = arg;
     printf("%d\n", st_arg->uid);
     printf("%s\n", st_arg->cgroup_path);
+    printf("%s\n", st_arg->argv[0]);
     fflush(stdout);
+
+    execve(st_arg->argv[1], st_arg->argv + 1, st_arg->envp); // argv[0] is this binary, this one
+    perror("execve");   // only reached if execve failed
+    return 127;
+}
+
+int cgroup_init(ctconfig *ct) {
+    if (mkdir(ct->cgroup_path, 0755) == -1 && errno != EEXIST) { // no error on directory exists
+        perror("mkdir");
+        return 1;
+    }
     return 0;
 }
 
-int rootful(void) {
+int cgroup_set(ctconfig *ct, const char *controller, uint64_t value) {
+    char cont_path[PATH_MAX];
+    int len = snprintf(cont_path, sizeof cont_path, "%s/%s", ct->cgroup_path, controller);
+    if (len < 0) return 1;
+
+    char buf[32];
+    ssize_t size = snprintf(buf, sizeof buf, "%llu", (unsigned long long)value); // cast cause uint64_t is different on systems
+
+    int fd = open(cont_path, O_WRONLY);
+    if (fd < 0) {
+        fprintf(stderr, "cgroup_set: failed to open\n");
+        return 2;
+    }
+
+    ssize_t n = write(fd, buf, (size_t)size);
+    if (n != size) {
+        perror("cgroup_set: write: ");
+        close(fd);
+        return 1;
+    }
+
+    close(fd);
+    return 0;
+}
+
+int rootful(int argc, char **argv) {
     int err = 1; // default to unsuccessful return
+    if (argc <= 1) {
+        printf("Usage...");
+        goto exit;
+    }
+
+    cgroup_limits limits = {
+        .memory_max = 2ULL << 30, // 2GB
+        .memory_swap_max = 0,
+    };
 
     ctconfig cfg = {
         .uid = 0,
         .gid = 0,
-        .argv = NULL,
+        .argv = argv,
         .envp = NULL,
-        .hostname = "nstest1",
+        .hostname = "ct1",
         .rootfs_path = "/tmp/rootfs01",
-        .cgroup_path = "/sys/fs/cgroup/ct/rootfs01",
+        .cgroup_path = "/sys/fs/cgroup/ct",
+        .limits     = limits,
     };
+
+    int ret = cgroup_init(&cfg);
+    if (ret != 0) goto exit;
 
     char *base_child_buf = malloc(STACK_SIZE);
     if (!base_child_buf) goto exit;
 
     char *top_child_buf = base_child_buf + STACK_SIZE; // we need the top cause the stack grows downwards, malloc gives bottom
-    int flags = CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC;
-    int ret = clone(container_init, top_child_buf, flags, &cfg);
-    if (ret == -1) {
+    int flags = CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWIPC | SIGCHLD;
+    int pid = clone(container, top_child_buf, flags, &cfg);
+    if (pid == -1) {
         perror("clone");
+        goto cleanup;
+    }
+
+    if (cgroup_set(&cfg, "cgroup.procs", (uint64_t)pid)) goto cleanup;
+    if (cgroup_set(&cfg, "memory.max", cfg.limits.memory_max)) goto cleanup;
+    if (cgroup_set(&cfg, "memory.swap.max", cfg.limits.memory_swap_max)) goto cleanup;
+
+    int status;
+    if (waitpid(pid, &status, 0) == -1) {
+        perror("waitpid");
+        goto cleanup;
+    }
+    else if (WIFSIGNALED(status)) {
+        fprintf(stderr, "ct: killed by signal %d\n", WTERMSIG(status));
+        goto cleanup;
+    }
+    else if (WIFEXITED(status)) {
+        fprintf(stderr, "ct: exited with %d\n", WEXITSTATUS(status));
+        goto cleanup;
+    }
+
+    if (rmdir(cfg.cgroup_path) == -1) {
+        perror("rmdir cgroup");
         goto cleanup;
     }
 
@@ -58,7 +153,6 @@ exit:
     return err;
 }
 
-int main(void) {
-    return rootful();
+int main(int argc, char **argv) {
+    return rootful(argc, argv);
 }
-
