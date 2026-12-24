@@ -1,5 +1,4 @@
-# fedora's musl-gcc compiler
-CC       := musl-gcc
+CC       ?= clang
 CFLAGS   ?= -Wall -Wextra -O2 -std=c11
 DBGFLAGS ?= -g3 -Wall -Wextra -Wshadow -Wconversion -Wpedantic -O0 -DDEBUG -fsanitize=address,leak,undefined -std=c11
 TARGET    = ct
