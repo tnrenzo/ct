@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <sched.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -16,9 +17,6 @@
 #include <sys/syscall.h>
 #include <linux/magic.h>
 #include <linux/limits.h>
-
-int rootful(int argc, char **argv);
-int container(void *arg);
 
 static const size_t STACK_SIZE = 1024 * 1024;
 
@@ -41,14 +39,49 @@ typedef struct {
     cgroup_limits limits;
 } ctconfig;
 
+int rootful(int argc, char **argv);
+int container(void *arg);
+int cgroup_init(ctconfig *ct);
+int cgroup_set(ctconfig *ct, const char *controller, uint64_t value);
+int cmd_parse(int argc, char **argv, ctconfig *ct);
+
 int container(void *arg) {
     ctconfig *st_arg = arg;
-    printf("%d\n", st_arg->uid);
-    printf("%s\n", st_arg->cgroup_path);
-    printf("%s\n", st_arg->argv[0]);
-    fflush(stdout);
 
-    execve(st_arg->argv[1], st_arg->argv + 1, st_arg->envp); // argv[0] is this binary, this one
+    /* rootfs setup */
+    // mark every mount ns as private
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0) {
+        perror("mount");
+        return 1;
+    }
+    char *rootfs = st_arg->rootfs_path;
+    if (mount(rootfs, rootfs, NULL, MS_REC | MS_BIND, NULL) != 0) {
+        perror("mount");
+        return 1;
+    }
+    if (chdir(rootfs) != 0) {
+        perror("chdir");
+        return 1;
+    }
+    if (syscall(SYS_pivot_root, ".", ".") != 0) {
+        perror("SYS_pivot_root");
+        return 1;
+    }
+    if (umount2(".", MNT_DETACH) != 0) {
+        perror("umount2");
+        return 1;
+    }
+    if (chdir("/") != 0) {
+        perror("chdir");
+        return 1;
+    }
+
+    if (sethostname(st_arg->hostname, strlen(st_arg->hostname)) != 0) {
+        perror("sethostname");
+        return 1;
+    }
+
+    execve(st_arg->argv[0], st_arg->argv, st_arg->envp); // argv[0] is this binary, this one
     perror("execve");   // only reached if execve failed
     return 127;
 }
@@ -86,28 +119,51 @@ int cgroup_set(ctconfig *ct, const char *controller, uint64_t value) {
     return 0;
 }
 
+int cmd_parse(int argc, char **argv, ctconfig *ct) {
+    int opt;
+    while((opt = getopt(argc, argv, "+r:h:")) != -1) {
+        switch(opt) {
+            case 'r': ct->rootfs_path = optarg; break;
+            case 'h': ct->hostname = optarg; break;
+            default: break;
+        }
+    }
+
+    const char *env = getenv("CT_ROOTFS");
+    if (env != NULL) ct->rootfs_path = (char *)env;
+
+    return 0;
+}
+
 int rootful(int argc, char **argv) {
     int err = 1; // default to unsuccessful return
-    if (argc <= 1) {
-        printf("Usage...");
-        goto exit;
-    }
 
     cgroup_limits limits = {
         .memory_max = 2ULL << 30, // 2GB
         .memory_swap_max = 0,
     };
 
+    char *envp[] = { "PATH=/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color", NULL };
     ctconfig cfg = {
         .uid = 0,
         .gid = 0,
         .argv = argv,
-        .envp = NULL,
+        .envp = envp,
         .hostname = "ct1",
-        .rootfs_path = "/tmp/rootfs01",
+        .rootfs_path = "./alpine-rootfs",
         .cgroup_path = "/sys/fs/cgroup/ct",
         .limits     = limits,
     };
+
+    if (cmd_parse(argc, argv, &cfg) != 0) {
+        printf("Usage...\n");
+        goto exit;
+    }
+    cfg.argv = argv + optind; // don't break execve
+    if (cfg.argv[0] == NULL) {
+        fprintf(stderr, "ct: no command specified\n");
+        goto exit;
+    }
 
     int ret = cgroup_init(&cfg);
     if (ret != 0) goto exit;
@@ -123,6 +179,7 @@ int rootful(int argc, char **argv) {
         goto cleanup;
     }
 
+    /* cgroup setup */
     if (cgroup_set(&cfg, "cgroup.procs", (uint64_t)pid)) goto cleanup;
     if (cgroup_set(&cfg, "memory.max", cfg.limits.memory_max)) goto cleanup;
     if (cgroup_set(&cfg, "memory.swap.max", cfg.limits.memory_swap_max)) goto cleanup;

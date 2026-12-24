@@ -4,3 +4,4 @@ ct
 ct-debug
 
 *.tar*
+alpine-rootfs/

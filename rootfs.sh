@@ -12,3 +12,11 @@ else
     echo "Install curl or wget"
     exit 1
 fi
+
+if command -v tar >/dev/null 2>&1; then
+    mkdir ./alpine-rootfs/
+    tar -xvf alpine-rootfs.tar.gz -C ./alpine-rootfs/
+else
+    echo "Install tar"
+    exit 1
+fi
