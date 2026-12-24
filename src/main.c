@@ -1,5 +1,5 @@
-#include <stddef.h>
 #define _GNU_SOURCE
+#include <stddef.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
