@@ -17,33 +17,19 @@
 #include <sys/syscall.h>
 #include <linux/magic.h>
 #include <linux/limits.h>
+#include <cjson/cJSON.h>
+
+#include "types.h"
 
 static const size_t STACK_SIZE = 1024 * 1024;
-
-typedef struct {
-    uint64_t memory_max;
-    uint64_t memory_swap_max;
-    uint64_t cpu_max;
-    uint64_t pids_max;
-    uint64_t io_max;
-} cgroup_limits;
-
-typedef struct {
-    int   uid;
-    int   gid;
-    char **argv;
-    char **envp;
-    char *hostname;
-    char *rootfs_path;
-    char *cgroup_path;
-    cgroup_limits limits;
-} ctconfig;
 
 int rootful(int argc, char **argv);
 int container(void *arg);
 int cgroup_init(ctconfig *ct);
 int cgroup_set(ctconfig *ct, const char *controller, uint64_t value);
 int cmd_parse(int argc, char **argv, ctconfig *ct);
+int oci_parse(const char *config_path, cJSON **cfg);
+int oci_set(ctconfig *st_arg, cJSON *cfg);
 
 int container(void *arg) {
     ctconfig *st_arg = arg;
@@ -76,8 +62,24 @@ int container(void *arg) {
         return 1;
     }
 
+    if (st_arg->cwd != NULL && chdir(st_arg->cwd) != 0) {
+        perror("chdir cwd");
+        return 1;
+    }
+
     if (sethostname(st_arg->hostname, strlen(st_arg->hostname)) != 0) {
         perror("sethostname");
+        return 1;
+    }
+
+    /* drop privileges last: setgid before setuid, since setuid would make
+     * setgid fail for an unprivileged uid */
+    if (setgid((gid_t)st_arg->gid) != 0) {
+        perror("setgid");
+        return 1;
+    }
+    if (setuid((uid_t)st_arg->uid) != 0) {
+        perror("setuid");
         return 1;
     }
 
@@ -121,10 +123,11 @@ int cgroup_set(ctconfig *ct, const char *controller, uint64_t value) {
 
 int cmd_parse(int argc, char **argv, ctconfig *ct) {
     int opt;
-    while((opt = getopt(argc, argv, "+r:h:")) != -1) {
+    while((opt = getopt(argc, argv, "+r:h:c:")) != -1) {
         switch(opt) {
             case 'r': ct->rootfs_path = optarg; break;
             case 'h': ct->hostname = optarg; break;
+            case 'c': ct->oci_config = optarg; break;
             default: break;
         }
     }
@@ -137,6 +140,8 @@ int cmd_parse(int argc, char **argv, ctconfig *ct) {
 
 int rootful(int argc, char **argv) {
     int err = 1; // default to unsuccessful return
+    cJSON *json = NULL;
+    int oci_used = 0;
 
     cgroup_limits limits = {
         .memory_max = 2ULL << 30, // 2GB
@@ -159,10 +164,28 @@ int rootful(int argc, char **argv) {
         printf("Usage...\n");
         goto exit;
     }
-    cfg.argv = argv + optind; // don't break execve
-    if (cfg.argv[0] == NULL) {
-        fprintf(stderr, "ct: no command specified\n");
-        goto exit;
+
+    if (cfg.oci_config != NULL) {
+        if (oci_parse(cfg.oci_config, &json) != 0) goto exit;
+        if (oci_set(&cfg, json) != 0) goto exit;
+        oci_used = 1;
+
+        /* root.path is relative to the bundle dir = dirname(config_path) */
+        static char rootfs_buf[PATH_MAX];
+        if (cfg.rootfs_path[0] != '/') {
+            const char *slash = strrchr(cfg.oci_config, '/');
+            if (slash != NULL) {
+                int dlen = (int)(slash - cfg.oci_config);
+                snprintf(rootfs_buf, sizeof rootfs_buf, "%.*s/%s", dlen, cfg.oci_config, cfg.rootfs_path);
+                cfg.rootfs_path = rootfs_buf;
+            }
+        }
+    } else {
+        cfg.argv = argv + optind; // don't break execve
+        if (cfg.argv[0] == NULL) {
+            fprintf(stderr, "ct: no command specified\n");
+            goto exit;
+        }
     }
 
     int ret = cgroup_init(&cfg);
@@ -205,6 +228,11 @@ int rootful(int argc, char **argv) {
 
     err = 0;
 cleanup:
+    if (oci_used) {
+        free(cfg.argv);
+        free(cfg.envp);
+    }
+    cJSON_Delete(json); // strings aliased by argv/envp go away with the tree
     free(base_child_buf);
 exit:
     return err;
